@@ -1,0 +1,161 @@
+using HDRPeakLock;
+using Microsoft.Win32;
+
+static class Tests
+{
+    static int count;
+    static void Check(bool ok, string name)
+    {
+        if (!ok) throw new Exception(name);
+        Console.WriteLine($"PASS {++count} {name}");
+    }
+
+    static void Fails(Action run, string text)
+    {
+        try { run(); }
+        catch (InvalidOperationException e) when (e.Message.Contains(text)) { Check(true, text); return; }
+        throw new Exception("Expected failure " + text);
+    }
+
+    static void Checksum(byte[] data, int start, int end) =>
+        data[end] = unchecked((byte)-data[start..end].Sum(b => b));
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        var command = LoginStartup.Command(@"C:\HDR 工具\HDRPeakLock.exe");
+        Check(command == "\"C:\\HDR 工具\\HDRPeakLock.exe\" --watch", "quoted watch command");
+        string testKey = $@"Software\HDRPeakLock-Test-{Guid.NewGuid():N}";
+        using (var key = Registry.CurrentUser.CreateSubKey(testKey, true, RegistryOptions.Volatile))
+        {
+            try
+            {
+                Check(!LoginStartup.Matches(key, command), "startup initially unchecked");
+                key.SetValue("Other", "keep");
+                LoginStartup.Set(key, command, true);
+                Check(key.GetValue("HDRPeakLock") as string == command, "register --watch");
+                Check(LoginStartup.Matches(key, command.ToUpperInvariant()), "startup path case");
+                LoginStartup.Set(key, command, false);
+                Check(key.GetValue("HDRPeakLock") == null && key.GetValue("Other") as string == "keep", "unregister only this app");
+                key.SetValue("HDRPeakLock", "old");
+                LoginStartup.Set(key, command, false);
+                Check(key.GetValue("HDRPeakLock") as string == "old", "preserve different registration");
+                LoginStartup.Set(key, command, true);
+                Check(LoginStartup.Matches(key, command), "update moved executable");
+                Fails(() => LoginStartup.Set(key, new string('x', 261), true), "启动命令过长");
+            }
+            finally { Registry.CurrentUser.DeleteSubKey(testKey); }
+        }
+        byte[] data = new byte[256];
+        Array.Fill(data, (byte)255, 1, 6);
+        data[126] = 2;
+        Checksum(data, 0, 127);
+        byte[] hdr = [0xe6,6,5,1,143,106,2];
+        data[128] = 2;
+        data[130] = 11;
+        hdr.CopyTo(data, 132);
+        Checksum(data, 128, 255);
+        Check(Edid.Peak(data) is > 1107 and < 1108, "CTA");
+        data[135]++;
+        Check(Edid.Peak(data) == null, "invalid checksum");
+        Array.Clear(data, 128, 128);
+        new byte[] {0x70,32,121,2,0,129,0,7}.CopyTo(data,128);
+        hdr.CopyTo(data,136);
+        Checksum(data,129,254);
+        Checksum(data,128,255);
+        Check(Edid.Peak(data) is > 1107 and < 1108, "padded DisplayID");
+        data[135] = 255;
+        Checksum(data,129,254);
+        Checksum(data,128,255);
+        Check(Edid.Peak(data) == null, "invalid nested length");
+
+        var start = new Reading("test", "display", 100, true, 1062.89, 1107.13, 6000, true);
+        var r = start;
+        int writes = 0;
+        void Set(string id, int w)
+        {
+            writes++;
+            r = r with { White = w, Peak = start.Peak * w / start.White };
+        }
+        var engine = new Calibration(() => r, Set, () => {});
+        Reading Run(double goal) => engine.Run(r, goal, default);
+        Check(Run(1107) == start, "already at closest upper bound");
+        Check(Run(1063) == start && writes == 0, "limit and tolerance avoid writes");
+        Check(Math.Abs(Run(975).Peak - 975) < 1 && writes == 1, "proportional correction");
+        engine.Restore(start);
+        Check(r == start, "undo");
+        Set(start.Id, 5675);
+        Check(Run(1107).White == 6000 && r.White == 6000, "keep 480 nits when EDID is unreachable");
+        Check(Run(1060).White < 6000 && Math.Abs(r.Peak - 1060) < .1, "refine inside one percent");
+        Check(Run(80).White == 1000 && r.White == 1000, "keep closest lower bound");
+        var gap = new Calibration(() => r, (_,w) => r = start with
+            { White = w, Peak = w < 4000 ? 700 + (w - 3999) * .1 : 870 + (w - 4000) * .1 }, () => {});
+        r = start with { White = 3998, Peak = 699.9 };
+        Check(gap.Run(r, 750, default).White == 3999 && r.White == 3999, "retain best across a discontinuity");
+        r = start with { Hdr = false };
+        Fails(() => Run(900), "已中止");
+        r = start;
+        using var cancel = new CancellationTokenSource();
+        var abort = new Calibration(() => r, Set, cancel.Cancel);
+        Fails(() => abort.Run(start, 900, cancel.Token), "已恢复");
+        Check(r == start, "cancel rolls back");
+        var changed = new Calibration(() => r, (id,w) => { Set(id,w); r = r with {Brightness = 80}; }, () => {});
+        Fails(() => changed.Run(start, 900, default), "已恢复");
+        Check(r.White == start.White, "brightness change rolls back");
+        r = start;
+        var stuck = new Calibration(() => r, (_,w) => r = r with { White = w }, () => {});
+        Fails(() => stuck.Run(start, 900, default), "没有按预期变化");
+        var broken = new Calibration(() => r, (_,_) => throw new InvalidOperationException("write"), () => {});
+        Fails(() => broken.Run(start, 900, default), "回滚失败");
+        var nonlinear = new Calibration(() => r, (_,w) => r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 2) }, () => {});
+        Check(Math.Abs(nonlinear.Run(start, 800, default).Peak - 800) <= 8, "binary fallback");
+        var monitor = new MonitorTrigger();
+        Check(!monitor.Observe(start,1107) && monitor.Observe(start,1107) && !monitor.Observe(start,1107), "one attempt per stable state");
+        var next = start with { Brightness = 50 };
+        Check(!monitor.Observe(next,1107) && monitor.Observe(next,1107), "brightness retrigger");
+        Check(!monitor.Observe(next with { Brightness = null },1107), "missing WMI");
+        Check(Tray.Labels(start) == ("100", "100"), "tray maximum");
+        Check(Tray.Labels(next with { Hdr = false }) == ("50", "--"), "HDR off");
+        Check(Tray.Labels(null) == ("--", "--"), "missing display");
+        Check(Tray.Labels(start with { Brightness = null, White = 1000 }) == ("--", "0"), "slider minimum");
+        Check(Tray.Labels(next with { White = 3500 }) == ("50", "50"), "slider midpoint");
+        Check(Tray.Labels(next with { White = 5675 }) == ("50", "94"), "round half step up");
+        Check(Tray.Labels(next with { White = 5674 }) == ("50", "93"), "round below half down");
+        string tip = Tray.Tooltip(start, true, "已保留最接近值（超出 ±1%）\n额外信息", start.EdidPeak);
+        Console.WriteLine(tip);
+        Check(tip.Contains("系统亮度 100%") && tip.Contains("HDR 内容亮度 100") &&
+            tip.Contains("EDID 目标") && tip.Contains("偏差") && tip.EndsWith("已保留最接近值"), "multiline status");
+        Check(Tray.Tooltip(next, false, "只读", 900).Contains("自定义"), "custom goal");
+        Check(Tray.Tooltip(next with { Hdr = false }, true, "等待", 900).Contains("HDR 已关闭"), "HDR off tooltip");
+        unsafe
+        {
+            var packet = Tray.Packet(1, 2, tip);
+            Check(packet.Size == 952 && (byte*)packet.Tip - (byte*)&packet == 40, "x64 NOTIFYICONDATAW v2 layout");
+            Check(new string(packet.Tip) == tip, "native UTF-16 tooltip");
+            string longTip = Tray.Tooltip(null, true, new string('测', 200), null);
+            var full = Tray.Packet(1, 2, longTip);
+            Check(longTip.Length == 127 && full.Tip[127] == 0 && new string(full.Tip) == longTip, "terminated full tooltip");
+        }
+        if (args is ["--preview", var path])
+        {
+            using var image = new Bitmap(540, 180);
+            using var g = Graphics.FromImage(image);
+            g.Clear(Color.FromArgb(225,230,235));
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+            int x = 12;
+            foreach (var (size, top, bottom) in new[] { (16,"100","100"), (20,"65","94"), (24,"80","50"), (32,"5","--") })
+            {
+                nint handle = Tray.MakeIcon(size,top,bottom);
+                using var icon = Icon.FromHandle(handle);
+                using var bmp = icon.ToBitmap();
+                g.DrawImage(bmp,x,12,120,120);
+                g.DrawImageUnscaled(bmp,x+50,140);
+                x += 132;
+                Tray.DestroyIcon(handle);
+            }
+            image.Save(path,System.Drawing.Imaging.ImageFormat.Png);
+        }
+
+    }
+}
