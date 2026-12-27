@@ -19,11 +19,10 @@ sealed class Dashboard : SynchronizationContext
     const string Settings = @"HKEY_CURRENT_USER\Software\HDRPeakLock";
     bool immediate;
     readonly DisplayGuard guard = new(Panel.Write);
-    readonly Calibration engine, delayedEngine;
+    readonly Calibration engine;
     Dashboard()
     {
-        engine = new(Panel.Read, guard.Write);
-        delayedEngine = new(() => { Dxgi.Invalidate(); return Panel.Read(); }, guard.Write,
+        engine = new(() => { Dxgi.Invalidate(); return Panel.Read(); }, guard.Write,
             settle: () => Thread.Sleep(300));
     }
     readonly MonitorTrigger trigger = new();
@@ -35,7 +34,7 @@ sealed class Dashboard : SynchronizationContext
     nint window, normal, large;
     Tray tray = null!;
     Reading? last, original, authorized;
-    CancellationTokenSource? job, verification;
+    CancellationTokenSource? job;
     bool enabled, sampling, confirming, quitting;
     string status = "只读监测中。校准会修改 Windows SDR 白电平。";
     string error = "正在读取内屏…";
@@ -165,7 +164,6 @@ sealed class Dashboard : SynchronizationContext
                 return 0;
             case BrightnessChanged:
                 if (ui.enabled && !ui.immediate) return 0;
-                ui.verification?.Cancel();
                 ui.events.Notify();
                 ui.Sample();
                 return 0;
@@ -197,7 +195,6 @@ sealed class Dashboard : SynchronizationContext
     void Close()
     {
         quitting = true;
-        verification?.Cancel();
         KillTimer(window,PollTimer);
         KillTimer(window,RefreshTimer);
         if (job != null) job.Cancel();
@@ -268,7 +265,6 @@ sealed class Dashboard : SynchronizationContext
                 if (enabled) Sample();
                 return;
             case Auto when enabled:
-                verification?.Cancel();
                 enabled = false;
                 authorized = null;
                 trigger.Reset();
@@ -426,33 +422,29 @@ sealed class Dashboard : SynchronizationContext
 
     async void Execute(Reading r, double goal, bool restore)
     {
-        verification?.Cancel();
         using var cancel = new CancellationTokenSource();
         job = cancel;
         bool automatic = enabled;
-        var activeEngine = immediate ? engine : delayedEngine;
         EnableWindow(controls[Immediate],0);
         if (!automatic)
         {
             status = restore ? "正在恢复…" : "正在校准…";
             Render();
         }
-        Reading? applied = null;
         try
         {
             if (restore)
             {
-                last = await Task.Run(() => activeEngine.Restore(original!));
+                last = await Task.Run(() => engine.Restore(original!));
                 original = null;
                 status = "已恢复初始白电平。";
             }
             else
             {
                 long start = Stopwatch.GetTimestamp();
-                var result = await Task.Run(() => activeEngine.Run(r, goal, cancel.Token, automatic));
+                var result = await Task.Run(() => engine.Run(r, goal, cancel.Token));
                 double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 if (result.White != r.White && original?.Id != r.Id) original = r;
-                if (immediate && result.White != r.White) applied = result;
                 status = ResultText(result, goal, elapsed);
                 last = result;
             }
@@ -476,11 +468,7 @@ sealed class Dashboard : SynchronizationContext
             {
                 Render();
                 if (events.Pending) Sample();
-                else
-                {
-                    if (verifyEvent) SetTimer(window, RefreshTimer, MonitorTrigger.StableMs, 0);
-                    if (applied != null) Verify(r, applied, goal);
-                }
+                else if (verifyEvent) SetTimer(window, RefreshTimer, MonitorTrigger.StableMs, 0);
             }
         }
     }
@@ -495,56 +483,5 @@ sealed class Dashboard : SynchronizationContext
     {
         string label = Math.Abs(result.Peak / goal - 1) <= .01 ? "已达标" : "已保留最接近值（超出 ±1%）";
         return $"{label}\nDXGI {result.Peak:F2} nits    /    SDR {result.Nits:F2} nits    /    校准 {elapsed:F1} ms";
-    }
-
-    async void Verify(Reading before, Reading applied, double goal)
-    {
-        using var cancel = new CancellationTokenSource();
-        verification = cancel;
-        try
-        {
-            var check = await engine.VerifyAsync(applied, cancel.Token);
-            if (cancel.IsCancellationRequested || confirming || quitting || job != null) return;
-            if (!Calibration.SameSetting(applied, check))
-            {
-                status = "显示设置已变化，已跳过本次复核。";
-                Sample();
-                return;
-            }
-            if (engine.Confirm(before, applied, check, goal))
-            {
-                status += "    /    已复核";
-                return;
-            }
-            // Serialize the exceptional rollback with all other writes and recheck ownership.
-            job = cancel;
-            var restored = await Task.Run(() => engine.RestoreIfCurrent(before, applied, cancel.Token));
-            if (restored != null) last = restored;
-            status = restored == null ? "显示设置已变化，已跳过恢复。" : "峰值未稳定，已恢复校准前的白电平。";
-        }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            if (cancel.IsCancellationRequested) return;
-            if (job == cancel)
-            {
-                enabled = false;
-                trigger.Reset();
-                status = $"复核后恢复失败，原白电平 {before.Nits:F2} nits。{ex.Message}";
-            }
-            else status = $"无法复核峰值。{ex.Message}";
-        }
-        finally
-        {
-            if (verification == cancel) verification = null;
-            if (job == cancel)
-            {
-                if (await guard.WasSlowAsync()) AfterStall();
-                job = null;
-                if (quitting) Close();
-                else if (events.Pending) Sample();
-            }
-            if (!quitting && !cancel.IsCancellationRequested) Render();
-        }
     }
 }

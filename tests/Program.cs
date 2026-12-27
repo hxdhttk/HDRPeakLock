@@ -77,7 +77,7 @@ static class Tests
             writes++;
             r = r with { White = w, Peak = start.Peak * w / start.White };
         }
-        var engine = new Calibration(() => r, Set, _ => throw new Exception("unexpected frame wait"));
+        var engine = new Calibration(() => r, Set, () => {});
         Reading Run(double goal) => engine.Run(r, goal, default);
         Check(Run(1107) == start, "already at closest upper bound");
         Check(Run(1063) == start && writes == 0, "limit and tolerance avoid writes");
@@ -89,48 +89,44 @@ static class Tests
         Check(Run(1060).White < 6000 && Math.Abs(r.Peak - 1060) < .1, "refine inside one percent");
         Check(Run(80).White == 1000 && r.White == 1000, "keep closest lower bound");
         var gap = new Calibration(() => r, (_,w) => r = start with
-            { White = w, Peak = w < 4000 ? 700 + (w - 3999) * .1 : 870 + (w - 4000) * .1 }, _ => {});
+            { White = w, Peak = w < 4000 ? 700 + (w - 3999) * .1 : 870 + (w - 4000) * .1 }, () => {});
         r = start with { White = 3998, Peak = 699.9 };
         Check(gap.Run(r, 750, default).White == 3999 && r.White == 3999, "retain best across a discontinuity");
         r = start with { Hdr = false };
         Fails(() => Run(900), "已中止");
         r = start;
         using var cancel = new CancellationTokenSource();
-        var abort = new Calibration(() => r, (id, w) => { Set(id,w); cancel.Cancel(); });
+        var abort = new Calibration(() => r, (id, w) => { Set(id,w); cancel.Cancel(); }, () => {});
         Fails(() => abort.Run(start, 900, cancel.Token), "已恢复");
         Check(r == start, "cancel rolls back");
-        var changed = new Calibration(() => r, (id,w) => { Set(id,w); r = r with {Brightness = 80}; }, _ => {});
+        var changed = new Calibration(() => r, (id,w) => { Set(id,w); r = r with {Brightness = 80}; }, () => {});
         Fails(() => changed.Run(start, 900, default), "已恢复");
         Check(r.White == start.White, "brightness change rolls back");
         r = start;
-        var stuck = new Calibration(() => r, (_,w) => r = r with { White = w }, _ => {});
+        var stuck = new Calibration(() => r, (_,w) => r = r with { White = w }, () => {});
         Fails(() => stuck.Run(start, 900, default), "没有按预期变化");
-        var broken = new Calibration(() => r, (_,_) => throw new InvalidOperationException("write"), _ => {});
+        var broken = new Calibration(() => r, (_,_) => throw new InvalidOperationException("write"), () => {});
         Fails(() => broken.Run(start, 900, default), "回滚失败");
-        var nonlinear = new Calibration(() => r, (_,w) => r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 2) }, _ => {});
+        var nonlinear = new Calibration(() => r, (_,w) => r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 2) }, () => {});
         Check(Math.Abs(nonlinear.Run(start, 800, default).Peak - 800) <= 8, "binary fallback");
         r = start;
-        int autoWrites = 0;
-        var automatic = new Calibration(() => r, (_, w) =>
+        foreach (bool immediate in new[] { false, true })
         {
-            autoWrites++;
-            r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 1.1) };
-        });
-        automatic.Run(start, 1062.5, default, true);
-        Check(autoWrites == 0, "avoid tiny automatic corrections");
-        var oneStep = automatic.Run(start, 800, default, true);
-        Check(autoWrites == 1 && Math.Abs(oneStep.Peak - 800) < Math.Abs(start.Peak - 800), "one automatic probe");
-        r = start;
-        int settled = 0, slowWrites = 0;
-        var pollingEngine = new Calibration(() => r, (_, w) =>
-        {
-            slowWrites++;
-            r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 1.1) };
-        }, settle: () => settled++);
-        var refined = pollingEngine.Run(start,800,default,true);
-        Check(slowWrites > 1 && Math.Abs(refined.Peak - 800) < .2, "pollingEngine auto refines nonlinear peak");
-        Check(settled >= slowWrites && settled >= 2, "pollingEngine reads and final confirmation");
-        r = oneStep;
+            r = start;
+            var trigger = new MonitorTrigger();
+            bool first = trigger.Observe(start,800,0,immediate,delayed: !immediate);
+            Check(first == immediate, $"event trigger immediate={immediate}");
+            Check(first || trigger.Observe(start,800,MonitorTrigger.PollMs,delayed:true), "trigger calibration");
+            int settled = 0, probes = 0;
+            var shared = new Calibration(() => r, (_, w) =>
+            {
+                probes++;
+                r = start with { White = w, Peak = start.Peak * Math.Pow(w / 6000d, 1.1) };
+            }, () => settled++);
+            var refined = shared.Run(start,800,default);
+            Check(probes > 1 && Math.Abs(refined.Peak - 800) < .2, "refine nonlinear peak");
+            Check(settled == probes + 1, "settle after each probe and before final verification");
+        }
         using var blocked = new ManualResetEventSlim();
         var guard = new DisplayGuard((_, _) => {}, () => { blocked.Wait(1500); return 0; });
         guard.Write("test", 5000);
@@ -139,39 +135,14 @@ static class Tests
         Check(!guard.WasSlowAsync().GetAwaiter().GetResult(), "no probe without writes");
         guard.Write("test", 5000);
         Check(!guard.WasSlowAsync().GetAwaiter().GetResult(), "responsive compositor");
-        var low = start with { White = 5950, Peak = 1054.03, RefreshHz = 240 };
-        r = low;
-        int probes = 0, framesWaited = 0;
-        var delayed = new Calibration(() => r, (_, w) =>
+        r = start;
+        int waits = 0;
+        var drift = new Calibration(() => r, Set, () =>
         {
-            probes++;
-            Check(w == 6000, "one target write");
-        }, _ =>
-        {
-            framesWaited++;
-            r = framesWaited == 1 ? low with { White = 6000 } : start;
+            if (++waits == 2) r = r with { Peak = 1040 };
         });
-        var applied = delayed.Run(low, 1107, default);
-        Check(applied == start && probes == 1 && framesWaited == 2, "retry stale white then stale DXGI without rewriting");
-        using var release = new ManualResetEventSlim();
-        using var entered = new ManualResetEventSlim();
-        var verifier = new Calibration(() => r, Set, _ => { entered.Set(); release.Wait(2000); });
-        var verifying = verifier.VerifyAsync(applied, default);
-        Check(entered.Wait(1000) && !verifying.IsCompleted, "verification does not block caller");
-        release.Set();
-        Check(verifier.Confirm(low, applied, verifying.GetAwaiter().GetResult(), 1107), "stable verification");
-        Check(!verifier.Confirm(low, applied, applied with { Peak = 1040 }, 1107), "reject drift");
-        int beforeWrites = writes;
-        r = start with { White = 5700 };
-        Check(verifier.RestoreIfCurrent(low, applied, default) == null && writes == beforeWrites, "preserve later white change");
-        r = start with { Brightness = 90 };
-        Check(verifier.RestoreIfCurrent(low, applied, default) == null && writes == beforeWrites, "preserve later brightness");
-        r = start with { Peak = 1040 };
-        Check(verifier.RestoreIfCurrent(low, applied, default)?.White == low.White, "guarded rollback");
-        using var superseded = new CancellationTokenSource();
-        var stale = new Calibration(() => r, Set, _ => superseded.Cancel());
-        try { stale.VerifyAsync(applied, superseded.Token).GetAwaiter().GetResult(); throw new Exception("expected cancellation"); }
-        catch (OperationCanceledException) { Check(true, "superseded verification"); }
+        Fails(() => drift.Run(start,975,default), "峰值未稳定");
+        Check(r == start && waits == 3, "unstable final reading rolls back and settles");
         var monitor = new MonitorTrigger();
         Check(!monitor.Observe(start,1107,0) && monitor.NeedsCheck, "schedule fast confirmation");
         Check(!monitor.Observe(start,1107,249) && monitor.Observe(start,1107,250) && !monitor.Observe(start,1107,600), "one attempt per stable state");
