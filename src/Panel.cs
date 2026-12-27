@@ -5,7 +5,7 @@ using Microsoft.Win32;
 
 namespace HDRPeakLock;
 
-record Reading(string Id, string Device, int? Brightness, bool Hdr, double Peak, double? EdidPeak, int White, bool Partial = false)
+record Reading(string Id, string Device, int? Brightness, bool Hdr, double Peak, double? EdidPeak, int White, bool Partial = false, double RefreshHz = 0, string Adapter = "")
 {
     public double Nits => White * 0.08;
 }
@@ -13,7 +13,7 @@ record Reading(string Id, string Device, int? Brightness, bool Hdr, double Peak,
 static unsafe class Panel
 {
     // Keep LUID as two 32-bit words for native 4-byte alignment.
-    record struct Luid(uint Low, int High);
+    internal readonly record struct Luid(uint Low, int High);
     [StructLayout(LayoutKind.Explicit, Size = 72)]
     struct DisplayPath
     {
@@ -22,6 +22,8 @@ static unsafe class Panel
         [FieldOffset(20)] public Luid Target;
         [FieldOffset(28)] public uint TargetId;
         [FieldOffset(36)] public uint Technology;
+        [FieldOffset(48)] public uint RefreshNumerator;
+        [FieldOffset(52)] public uint RefreshDenominator;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -78,18 +80,20 @@ static unsafe class Panel
     public static Reading Read()
     {
         var (path, id, device, key) = Find();
+        var brightness = Wmi.Brightness();
         var white = new Request(11, 24, path.Target, path.TargetId);
         Check(DisplayConfigGetDeviceInfo(ref white));
-        var (hdr, peak) = Dxgi.Read(device);
+        var (hdr, peak, adapter) = Dxgi.Read(path.Target, id, device);
         var bytes = Registry.GetValue(key, "EDID", null) as byte[];
-        return new(id, device, Wmi.Brightness(), hdr, peak, Edid.Peak(bytes), white.Value,
-            bytes is { Length: >= 128 } && bytes.Length / 128 <= bytes[126]);
+        return new(id, device, brightness, hdr, peak, Edid.Peak(bytes), white.Value,
+            bytes is { Length: >= 128 } && bytes.Length / 128 <= bytes[126],
+            path.RefreshDenominator == 0 ? 0 : (double)path.RefreshNumerator / path.RefreshDenominator, adapter);
     }
 
     public static void Write(string expectedId, int level)
     {
         var (path, id, device, _) = Find();
-        if (expectedId != id || level is < Calibration.Min or > Calibration.Max || !Dxgi.Read(device).Hdr)
+        if (expectedId != id || level is < Calibration.Min or > Calibration.Max || !Dxgi.Read(path.Target, id, device).Hdr)
             throw new InvalidOperationException("输出、HDR 状态或白电平范围不符合写入条件");
         // Undocumented SET_SDR_WHITE_LEVEL. Size includes the padded finalValue byte.
         var set = new Request(-18, 28, path.Target, path.TargetId) { Value = level, Final = 1 };

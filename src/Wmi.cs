@@ -13,14 +13,29 @@ static unsafe class Wmi
 
     static nint* Table(nint obj) => *(nint**)obj;
 
-    public static int? Brightness()
+    public static int? Brightness() => Query(null, default);
+
+    // A blocking, semisynchronous WMI subscription runs on its own COM thread.
+    // Never pass the enumerator or the event object to the UI thread.
+    public static void Watch(Action changed, CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            Query(changed, stop);
+            if (stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(30))) return;
+        }
+    }
+
+    static int? Query(Action? changed, CancellationToken stop)
     {
         int hr = CoInitializeEx(0, 0);
         if (hr < 0 && hr != unchecked((int)0x80010106)) return null;
         nint locator = 0, service = 0, rows = 0;
         nint ns = Marshal.StringToBSTR(@"ROOT\WMI");
         nint language = Marshal.StringToBSTR("WQL");
-        nint query = Marshal.StringToBSTR("SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE");
+        nint query = Marshal.StringToBSTR(changed == null
+            ? "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE"
+            : "SELECT * FROM WmiMonitorBrightnessEvent");
         try
         {
             if (CoCreateInstance(new Guid("4590f811-1d3a-11d0-891f-00aa004b2e24"), 0, 1,
@@ -28,7 +43,8 @@ static unsafe class Wmi
             var connect = (delegate* unmanaged[Stdcall]<nint,nint,nint,nint,nint,int,nint,nint,nint*,int>)Table(locator)[3];
             if (connect(locator, ns, 0, 0, 0, 128, 0, 0, &service) < 0 ||
                 CoSetProxyBlanket(service, 10, 0, 0, 3, 3, 0, 0) < 0) return null;
-            var exec = (delegate* unmanaged[Stdcall]<nint,nint,nint,int,nint,nint*,int>)Table(service)[20];
+            // IWbemServices::ExecQuery or ExecNotificationQuery.
+            var exec = (delegate* unmanaged[Stdcall]<nint,nint,nint,int,nint,nint*,int>)Table(service)[changed == null ? 20 : 22];
             if (exec(service, language, query, 0x30, 0, &rows) < 0) return null;
             var next = (delegate* unmanaged[Stdcall]<nint,int,uint,nint*,uint*,int>)Table(rows)[4];
             int? result = null;
@@ -37,7 +53,16 @@ static unsafe class Wmi
             {
                 nint row = 0;
                 uint count = 0;
-                int status = next(rows, 1500, 1, &row, &count);
+                if (stop.IsCancellationRequested) return null;
+                int status = next(rows, changed == null ? 1500 : 1000, 1, &row, &count);
+                if (changed != null)
+                {
+                    if (row != 0) Marshal.Release(row);
+                    if (status == 0x40004 && count == 0) continue; // WBEM_S_TIMEDOUT
+                    if (status < 0 || count == 0 || stop.IsCancellationRequested) return null;
+                    changed();
+                    continue;
+                }
                 if (count == 0) return status == 1 ? result : null;
                 try
                 {

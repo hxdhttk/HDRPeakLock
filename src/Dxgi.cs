@@ -8,6 +8,15 @@ static unsafe class Dxgi
     static extern int CreateDXGIFactory1(in Guid guid, out nint factory);
 
     [StructLayout(LayoutKind.Sequential)]
+    struct AdapterDesc
+    {
+        public fixed char Name[128];
+        public uint VendorId, DeviceId, SubSysId, Revision;
+        public nuint VideoMemory, SystemMemory, SharedMemory;
+        public Panel.Luid Luid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct OutputDesc1
     {
         public fixed char Name[32];
@@ -19,54 +28,104 @@ static unsafe class Dxgi
         public float Min, Max, FullFrame;
     }
 
+    // Shared by sampling and verification workers. No DXGI calls on window messages.
+    static readonly object gate = new();
+    static nint factory, output6;
+    static Panel.Luid boundLuid;
+    static string? boundId, boundDevice;
+    static string adapterName = "";
+    static int invalidated;
     static nint* Table(nint obj) => *(nint**)obj;
 
-    static nint Enumerate(nint obj, int slot, uint index)
+    public static void Invalidate() => Interlocked.Exchange(ref invalidated, 1);
+
+    static void Clear()
     {
-        nint result;
-        int hr = ((delegate* unmanaged[Stdcall]<nint,uint,nint*,int>)Table(obj)[slot])(obj,index,&result);
-        if (hr == unchecked((int)0x887A0002)) return 0; // DXGI_ERROR_NOT_FOUND
-        Marshal.ThrowExceptionForHR(hr);
-        return result;
+        if (output6 != 0) Marshal.Release(output6);
+        if (factory != 0) Marshal.Release(factory);
+        output6 = factory = 0;
+        boundId = boundDevice = null;
     }
 
-    public static (bool Hdr, float Peak) Read(string device)
+    public static void Close()
     {
-        // Recreate the factory for each sample to avoid stale output metadata.
-        Marshal.ThrowExceptionForHR(CreateDXGIFactory1(new Guid("770aae78-f26f-4dba-a829-253c83d1b387"), out var factory));
+        lock (gate) Clear();
+    }
+
+    static bool IsCurrent() =>
+        ((delegate* unmanaged[Stdcall]<nint,int>)Table(factory)[13])(factory) != 0;
+
+    static bool Describe(nint output, string device, out OutputDesc1 desc)
+    {
+        var get = (delegate* unmanaged[Stdcall]<nint,OutputDesc1*,int>)Table(output)[27];
+        OutputDesc1 value = default;
+        int hr = get(output, &value);
+        desc = value;
+        return hr >= 0 && value.Attached != 0 && new string(value.Name) == device;
+    }
+
+    static OutputDesc1 Bind(Panel.Luid luid, string device)
+    {
+        Marshal.ThrowExceptionForHR(CreateDXGIFactory1(new Guid("1bc6ea02-ef36-464f-bf0c-21ca39e5168a"), out factory));
+        var byLuid = (delegate* unmanaged[Stdcall]<nint,Panel.Luid,Guid*,nint*,int>)Table(factory)[26];
+        var iid = new Guid("2411e7e1-12ac-4ccf-bd14-9798e8534dc0"); // IDXGIAdapter
+        nint adapter = 0;
+        Marshal.ThrowExceptionForHR(byLuid(factory, luid, &iid, &adapter));
         try
         {
-            for (uint i = 0; ; i++)
+            AdapterDesc info;
+            var getDesc = (delegate* unmanaged[Stdcall]<nint,AdapterDesc*,int>)Table(adapter)[8];
+            Marshal.ThrowExceptionForHR(getDesc(adapter, &info));
+            if (info.Luid != luid) throw new InvalidOperationException("内屏适配器标识不一致");
+            adapterName = new string(info.Name);
+
+            var enumerate = (delegate* unmanaged[Stdcall]<nint,uint,nint*,int>)Table(adapter)[7];
+            var iid6 = new Guid("068346e8-aaec-4b84-add7-137f513f77a1");
+            for (uint j = 0; ; j++)
             {
-                var adapter = Enumerate(factory, 12, i); // EnumAdapters1
-                if (adapter == 0) break;
+                nint output;
+                int hr = enumerate(adapter, j, &output);
+                if (hr == unchecked((int)0x887A0002)) break;
+                Marshal.ThrowExceptionForHR(hr);
                 try
                 {
-                    for (uint j = 0; ; j++)
+                    if (Marshal.QueryInterface(output, in iid6, out var candidate) < 0) continue;
+                    try
                     {
-                        var output = Enumerate(adapter, 7, j); // EnumOutputs
-                        if (output == 0) break;
-                        try
-                        {
-                            var iid = new Guid("068346e8-aaec-4b84-add7-137f513f77a1");
-                            if (Marshal.QueryInterface(output, in iid, out var output6) < 0) continue;
-                            try
-                            {
-                                OutputDesc1 desc;
-                                var getDesc1 = (delegate* unmanaged[Stdcall]<nint,OutputDesc1*,int>)Table(output6)[27];
-                                Marshal.ThrowExceptionForHR(getDesc1(output6, &desc));
-                                if (desc.Attached != 0 && new string(desc.Name) == device)
-                                    return (desc.ColorSpace == 12, desc.Max);
-                            }
-                            finally { Marshal.Release(output6); }
-                        }
-                        finally { Marshal.Release(output); }
+                        if (!Describe(candidate, device, out var desc)) continue;
+                        output6 = candidate;
+                        candidate = 0;
+                        return desc;
                     }
+                    finally { if (candidate != 0) Marshal.Release(candidate); }
                 }
-                finally { Marshal.Release(adapter); }
+                finally { Marshal.Release(output); }
             }
         }
-        finally { Marshal.Release(factory); }
-        throw new InvalidOperationException("找不到内屏对应的 DXGI 输出");
+        finally { Marshal.Release(adapter); }
+        throw new InvalidOperationException("内屏所属适配器上找不到匹配的 DXGI 输出");
+    }
+
+    public static (bool Hdr, float Peak, string Adapter) Read(Panel.Luid luid, string id, string device)
+    {
+        lock (gate)
+        {
+            try
+            {
+                OutputDesc1 desc;
+                if (Interlocked.Exchange(ref invalidated, 0) != 0 || output6 == 0 ||
+                    boundLuid != luid || boundId != id || boundDevice != device || !IsCurrent() ||
+                    !Describe(output6, device, out desc))
+                {
+                    Clear();
+                    desc = Bind(luid, device);
+                    boundLuid = luid;
+                    boundId = id;
+                    boundDevice = device;
+                }
+                return (desc.ColorSpace == 12, desc.Max, adapterName);
+            }
+            catch { Clear(); throw; }
+        }
     }
 }

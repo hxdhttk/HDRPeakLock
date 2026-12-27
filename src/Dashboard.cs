@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using Microsoft.Win32;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static HDRPeakLock.Native;
@@ -8,9 +10,22 @@ namespace HDRPeakLock;
 sealed class Dashboard : SynchronizationContext
 {
     const string Title = "HDR Peak Lock";
+    const uint BrightnessChanged = 0x8003;
+    const int PollTimer = 1, RefreshTimer = 2;
+    readonly FrameEvents events = new();
+    bool waitingForFrame, verifyEvent;
     const int Manual = 101, Auto = 102, Undo = 103, Hide = 104, Custom = 105, Target = 106,
-        Open = 107, Exit = 108, Startup = 109;
-    readonly Calibration engine = new(Panel.Read, Panel.Write, () => Thread.Sleep(300));
+        Open = 107, Exit = 108, Startup = 109, Immediate = 110;
+    const string Settings = @"HKEY_CURRENT_USER\Software\HDRPeakLock";
+    bool immediate;
+    readonly DisplayGuard guard = new(Panel.Write);
+    readonly Calibration engine, delayedEngine;
+    Dashboard()
+    {
+        engine = new(Panel.Read, guard.Write);
+        delayedEngine = new(() => { Dxgi.Invalidate(); return Panel.Read(); }, guard.Write,
+            settle: () => Thread.Sleep(300));
+    }
     readonly MonitorTrigger trigger = new();
     readonly SystemTheme theme = new();
     readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> queue = new();
@@ -20,7 +35,7 @@ sealed class Dashboard : SynchronizationContext
     nint window, normal, large;
     Tray tray = null!;
     Reading? last, original, authorized;
-    CancellationTokenSource? job;
+    CancellationTokenSource? job, verification;
     bool enabled, sampling, confirming, quitting;
     string status = "只读监测中。校准会修改 Windows SDR 白电平。";
     string error = "正在读取内屏…";
@@ -84,6 +99,7 @@ sealed class Dashboard : SynchronizationContext
         Add(4,"STATIC","",24,105,496,54);
         Add(Custom,"BUTTON","自定义目标 (nits)",24,164,165,28,0x10003);
         Add(Target,"EDIT","1100",200,164,108,27,0x812002 | 0x10000);
+        Add(Immediate,"BUTTON","立即响应",340,164,170,28,0x10002);
         SendMessageW(controls[Target], 0xc5, 5, 0);
         Add(5,"STATIC","",24,207,490,81);
         Add(Manual,"BUTTON","立即校准",24,302,110,39,0x10001);
@@ -97,9 +113,16 @@ sealed class Dashboard : SynchronizationContext
         theme.Apply(window, controls.Values, SystemTheme.ReadDark());
         enabled = watch;
         if (watch) status = "自动校准已开启，等待稳定读数。";
+        try { immediate = Registry.GetValue(Settings, "Immediate", 0) is 1; }
+        catch (Exception ex) { status = $"读取响应模式失败，使用延迟校准。{ex.Message}"; }
         Render();
         if (!watch) ShowWindow(window, 5);
-        SetTimer(window, 1, 2000, 0);
+        SetTimer(window, PollTimer, MonitorTrigger.PollMs, 0);
+        var stop = new CancellationTokenSource();
+        var watcher = new Thread(() => Wmi.Watch(
+            () => PostMessageW(window, BrightnessChanged, 0, 0), stop.Token))
+            { IsBackground = true, Name = "Brightness events" };
+        watcher.Start();
         Sample();
         while (GetMessageW(out var msg, 0, 0, 0) > 0)
         {
@@ -107,6 +130,8 @@ sealed class Dashboard : SynchronizationContext
             TranslateMessage(ref msg);
             DispatchMessageW(ref msg);
         }
+        stop.Cancel();
+        if (watcher.Join(50)) stop.Dispose();
         DeleteObject(normal);
         DeleteObject(large);
         if (smallIcon != 0) Tray.DestroyIcon(smallIcon);
@@ -121,6 +146,10 @@ sealed class Dashboard : SynchronizationContext
         if (ui.tray == null) return DefWindowProcW(h,m,w,l);
         switch (m)
         {
+            case 0x7e: // WM_DISPLAYCHANGE
+            case 0x218 when w is 7 or 18: // resume
+                Dxgi.Invalidate();
+                break;
             case 0x1a: // WM_SETTINGCHANGE
             case 0x31a: // WM_THEMECHANGED
             case 0x15: // WM_SYSCOLORCHANGE
@@ -134,7 +163,22 @@ sealed class Dashboard : SynchronizationContext
             case Dispatch:
                 while (ui.queue.TryDequeue(out var item)) item.Callback(item.State);
                 return 0;
-            case 0x113: ui.Sample(); return 0;
+            case BrightnessChanged:
+                if (ui.enabled && !ui.immediate) return 0;
+                ui.verification?.Cancel();
+                ui.events.Notify();
+                ui.Sample();
+                return 0;
+            case 0x113:
+                if (w == RefreshTimer) KillTimer(h, RefreshTimer);
+                else if (ui.verifyEvent && !ui.events.Pending)
+                {
+                    // Keep a coincident poll from consuming the delayed DXGI check.
+                    if (ui.job == null && !ui.sampling) SetTimer(h, RefreshTimer, MonitorTrigger.StableMs, 0);
+                    return 0;
+                }
+                ui.Sample();
+                return 0;
             case 0x111:
                 if ((int)(w >> 16) == 0) ui.Command((int)w & 0xffff);
                 return 0;
@@ -153,7 +197,9 @@ sealed class Dashboard : SynchronizationContext
     void Close()
     {
         quitting = true;
-        KillTimer(window,1);
+        verification?.Cancel();
+        KillTimer(window,PollTimer);
+        KillTimer(window,RefreshTimer);
         if (job != null) job.Cancel();
         else DestroyWindow(window);
     }
@@ -166,6 +212,7 @@ sealed class Dashboard : SynchronizationContext
         Item(Open,"显示面板");
         Item(Manual,"立即校准");
         Item(Auto,AutoLabel);
+        AppendMenuW(menu,(immediate ? 8u : 0u) | (job != null ? 3u : 0u),Immediate,"立即响应");
         Item(Undo,"恢复初始值");
         AppendMenuW(menu,0x800,0,"");
         bool startup = false;
@@ -204,7 +251,24 @@ sealed class Dashboard : SynchronizationContext
             case Hide: ShowWindow(window,0); return;
             case Exit: Close(); return;
             case Custom: Render(); return;
+            case Immediate:
+                if (job != null) return;
+                try { Registry.SetValue(Settings, "Immediate", immediate ? 0 : 1, RegistryValueKind.DWord); }
+                catch (Exception ex)
+                {
+                    MessageBoxW(window,$"保存响应模式失败。\n{ex.Message}",Title,0x10);
+                    return;
+                }
+                immediate = !immediate;
+                verifyEvent = false;
+                trigger.Reset();
+                KillTimer(window, RefreshTimer);
+                status = immediate ? "已选择立即响应。" : "已选择延迟校准，连续两次轮询亮度一致后校准。";
+                Render();
+                if (enabled) Sample();
+                return;
             case Auto when enabled:
+                verification?.Cancel();
                 enabled = false;
                 authorized = null;
                 trigger.Reset();
@@ -229,6 +293,7 @@ sealed class Dashboard : SynchronizationContext
         confirming = true;
         int answer = MessageBoxW(window, question + "\n将通过未公开接口更改内屏 SDR 白电平。\n成功后保留设置，退出前可恢复初始值。",Title,0x131);
         confirming = false;
+        if (events.Pending) PostMessageW(window, BrightnessChanged, 0, 0);
         if (answer != 1 || quitting) return;
         if (id == Auto)
         {
@@ -237,6 +302,7 @@ sealed class Dashboard : SynchronizationContext
             trigger.Reset();
             status = "自动校准已开启，等待稳定读数。";
             Render();
+            Sample();
         }
         else Execute(r,goal,id == Undo);
     }
@@ -246,6 +312,8 @@ sealed class Dashboard : SynchronizationContext
         bool idle = job == null && !enabled;
         void Enable(int id, bool on) => EnableWindow(controls[id],on ? 1 : 0);
         Enable(Custom,idle);
+        Enable(Immediate,job == null);
+        SendMessageW(controls[Immediate], 0xf1, immediate ? 1 : 0, 0);
         Enable(Target,idle && IsCustom);
         Enable(Manual,idle && last?.Hdr == true && Goal != null);
         Enable(Auto,enabled || (idle && last is { Hdr:true, Brightness:not null } && Goal != null));
@@ -270,14 +338,44 @@ sealed class Dashboard : SynchronizationContext
             (r.White == Calibration.Max && delta < -.01 ? "    ·    已达白电平上限" : ""));
     }
 
+    static bool Dragging => GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0;
+
     async void Sample()
     {
-        if (sampling || job != null || confirming || quitting) return;
+        if (job != null || quitting || sampling || waitingForFrame) return;
+        if (enabled && Dragging)
+        {
+            SetTimer(window, RefreshTimer, 50, 0);
+            return;
+        }
+        if (confirming)
+        {
+            if (verifyEvent) SetTimer(window, RefreshTimer, MonitorTrigger.StableMs, 0);
+            return;
+        }
+        bool fromEvent = events.Pending;
+        if (fromEvent)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long remaining = events.Remaining(now, last?.RefreshHz ?? 0);
+            if (remaining > 0)
+            {
+                waitingForFrame = true;
+                try { await Task.Run(() => FrameEvents.WaitUntil(now + remaining)); }
+                finally { waitingForFrame = false; }
+                Sample();
+                return;
+            }
+            events.Begin(now);
+        }
+        KillTimer(window, RefreshTimer);
         sampling = true;
         try
         {
             var r = await Task.Run(Panel.Read);
             if (quitting || confirming || job != null) return;
+            if (fromEvent && immediate) verifyEvent = true;
+            var previous = last;
             last = r;
             if (enabled && authorized == null && r.Hdr && r.EdidPeak != null && r.Brightness != null)
                 authorized = r;
@@ -286,40 +384,76 @@ sealed class Dashboard : SynchronizationContext
                 enabled = false;
                 status = "内屏输出或 EDID 目标发生变化，已暂停自动写入。";
             }
-            Render();
-            if (enabled && authorized != null && trigger.Observe(r,Goal)) Execute(r,Goal!.Value,false);
+            if (enabled && (events.Pending || Dragging))
+            {
+                if (!events.Pending) SetTimer(window, RefreshTimer, 50, 0);
+                return;
+            }
+            // A delayed DXGI update can arrive after an immediate no-op or write.
+            // Recheck once after the burst, never delay the initial calibration.
+            bool recheck = verifyEvent && !fromEvent && !events.Pending;
+            if (recheck) verifyEvent = false;
+            bool followUp = immediate && fromEvent;
+            if (enabled && authorized != null)
+            {
+                if (recheck && previous != null && previous.White == r.White &&
+                    Math.Abs(previous.Peak - r.Peak) > r.Peak * 0.001) trigger.Reset();
+                if (trigger.Observe(r, Goal, Environment.TickCount64, fromEvent || recheck, delayed: !immediate))
+                    Execute(r, Goal!.Value, false);
+                else followUp |= immediate && trigger.NeedsCheck;
+            }
+            if (job == null)
+            {
+                Render();
+                if (followUp) SetTimer(window, RefreshTimer, MonitorTrigger.StableMs, 0);
+            }
         }
         catch (Exception ex)
         {
             if (quitting || confirming || job != null) return;
+            verifyEvent = false;
             last = null;
             error = ex.Message;
             trigger.Reset();
             Render();
         }
-        finally { sampling = false; }
+        finally
+        {
+            sampling = false;
+            if (events.Pending) Sample();
+        }
     }
 
     async void Execute(Reading r, double goal, bool restore)
     {
+        verification?.Cancel();
         using var cancel = new CancellationTokenSource();
         job = cancel;
-        status = restore ? "正在恢复…" : "正在校准并复核读数…";
-        Render();
+        bool automatic = enabled;
+        var activeEngine = immediate ? engine : delayedEngine;
+        EnableWindow(controls[Immediate],0);
+        if (!automatic)
+        {
+            status = restore ? "正在恢复…" : "正在校准…";
+            Render();
+        }
+        Reading? applied = null;
         try
         {
             if (restore)
             {
-                await Task.Run(() => engine.Restore(original!));
+                last = await Task.Run(() => activeEngine.Restore(original!));
                 original = null;
                 status = "已恢复初始白电平。";
             }
             else
             {
-                var result = await Task.Run(() => engine.Run(r, goal, cancel.Token));
+                long start = Stopwatch.GetTimestamp();
+                var result = await Task.Run(() => activeEngine.Run(r, goal, cancel.Token, automatic));
+                double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 if (result.White != r.White && original?.Id != r.Id) original = r;
-                string label = Math.Abs(result.Peak / goal - 1) <= .01 ? "已达标" : "已保留最接近值（超出 ±1%）";
-                status = $"{label}\nDXGI {result.Peak:F2} nits    /    SDR {result.Nits:F2} nits";
+                if (immediate && result.White != r.White) applied = result;
+                status = ResultText(result, goal, elapsed);
                 last = result;
             }
         }
@@ -335,9 +469,82 @@ sealed class Dashboard : SynchronizationContext
         }
         finally
         {
+            if (await guard.WasSlowAsync()) AfterStall();
             job = null;
             if (quitting) Close();
-            else { Render(); Sample(); }
+            else
+            {
+                Render();
+                if (events.Pending) Sample();
+                else
+                {
+                    if (verifyEvent) SetTimer(window, RefreshTimer, MonitorTrigger.StableMs, 0);
+                    if (applied != null) Verify(r, applied, goal);
+                }
+            }
+        }
+    }
+
+    void AfterStall()
+    {
+        if (enabled) trigger.AfterStall(Environment.TickCount64);
+        status = (enabled ? $"上次显示响应过慢，写入间隔至少 {MonitorTrigger.CooldownMs / 1000} 秒。" : "检测到显示响应过慢。") + "\n" + status;
+    }
+
+    static string ResultText(Reading result, double goal, double elapsed)
+    {
+        string label = Math.Abs(result.Peak / goal - 1) <= .01 ? "已达标" : "已保留最接近值（超出 ±1%）";
+        return $"{label}\nDXGI {result.Peak:F2} nits    /    SDR {result.Nits:F2} nits    /    校准 {elapsed:F1} ms";
+    }
+
+    async void Verify(Reading before, Reading applied, double goal)
+    {
+        using var cancel = new CancellationTokenSource();
+        verification = cancel;
+        try
+        {
+            var check = await engine.VerifyAsync(applied, cancel.Token);
+            if (cancel.IsCancellationRequested || confirming || quitting || job != null) return;
+            if (!Calibration.SameSetting(applied, check))
+            {
+                status = "显示设置已变化，已跳过本次复核。";
+                Sample();
+                return;
+            }
+            if (engine.Confirm(before, applied, check, goal))
+            {
+                status += "    /    已复核";
+                return;
+            }
+            // Serialize the exceptional rollback with all other writes and recheck ownership.
+            job = cancel;
+            var restored = await Task.Run(() => engine.RestoreIfCurrent(before, applied, cancel.Token));
+            if (restored != null) last = restored;
+            status = restored == null ? "显示设置已变化，已跳过恢复。" : "峰值未稳定，已恢复校准前的白电平。";
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (cancel.IsCancellationRequested) return;
+            if (job == cancel)
+            {
+                enabled = false;
+                trigger.Reset();
+                status = $"复核后恢复失败，原白电平 {before.Nits:F2} nits。{ex.Message}";
+            }
+            else status = $"无法复核峰值。{ex.Message}";
+        }
+        finally
+        {
+            if (verification == cancel) verification = null;
+            if (job == cancel)
+            {
+                if (await guard.WasSlowAsync()) AfterStall();
+                job = null;
+                if (quitting) Close();
+                else if (events.Pending) Sample();
+            }
+            if (!quitting && !cancel.IsCancellationRequested) Render();
         }
     }
 }

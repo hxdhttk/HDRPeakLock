@@ -53,6 +53,7 @@ static unsafe class Native
     [DllImport("user32")] internal static extern int GetDpiForSystem();
     [DllImport("user32")] internal static extern int AdjustWindowRect(ref Rect rect, uint style, int menu);
     [DllImport("user32")] internal static extern int GetCursorPos(out Point point);
+    [DllImport("user32")] internal static extern short GetAsyncKeyState(int key);
     [DllImport("user32")] internal static extern nint CreatePopupMenu();
     [DllImport("user32", CharSet=CharSet.Unicode)] internal static extern int AppendMenuW(nint menu, uint flags, nint id, string label);
     [DllImport("user32")] internal static extern int TrackPopupMenu(nint menu, uint flags, int x, int y, int reserved, nint owner, nint rect);
