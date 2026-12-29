@@ -88,20 +88,7 @@ sealed unsafe class Tray(nint window) : IDisposable
 
     internal static string Tooltip(Reading? r, bool auto, string status, double? goal)
     {
-        string text = $"HDR Peak Lock · {(auto ? "自动校准" : "只读")}";
-        if (r != null)
-        {
-            var (top, bottom) = Labels(r);
-            text += $"\n系统亮度 {top}{(r.Brightness.HasValue ? "%" : "")} HDR 内容亮度 {bottom}";
-            if (r.Hdr)
-            {
-                text += $"\nSDR 白电平 {r.Nits:F2} nits\nHDR 峰值 {r.Peak:F2} nits";
-                if (goal is >= 80 and <= 10000)
-                    text += $"\n{(goal == r.EdidPeak ? "EDID" : "自定义")} 目标 {goal:F2} nits 偏差 {100 * (r.Peak / goal.Value - 1):+0.00;-0.00;0.00}%";
-                else text += "\n目标不可用";
-            }
-            else text += "\nHDR 已关闭";
-        }
+        const int maxLength = 127;
         string summary = status.Split('\n')[0] switch
         {
             "已保留最接近值（超出 ±1%）" => "已保留最接近值",
@@ -109,9 +96,32 @@ sealed unsafe class Tray(nint window) : IDisposable
             "自动校准已开启，等待稳定读数。" => "等待稳定读数",
             var other => other
         };
+        string text = $"HDR Peak Lock · {(auto ? "自动校准" : "只读")}";
+        if (r != null)
+        {
+            var (top, bottom) = Labels(r);
+            text += $"\n系统亮度 {top}{(r.Brightness.HasValue ? "%" : "")} HDR 内容亮度 {bottom}";
+            if (r.Hdr)
+            {
+                string details = $"\nSDR 白电平 {r.Nits:F2} nits\nHDR 峰值 {r.Peak:F2} nits";
+                if (goal is >= 80 and <= 10000)
+                {
+                    string source = goal == r.EdidPeak ? "EDID" : "自定义";
+                    string offset = $"{100 * (r.Peak / goal.Value - 1):+0.00;-0.00;0.00}%";
+                    details += $"\n{source} 目标 {goal:F2} nits 偏差 {offset}";
+                    // Share the unit before sacrificing any of the status message.
+                    if (text.Length + details.Length + 1 + summary.Length > maxLength)
+                        details = $"\nSDR 白电平 {r.Nits:F2}\nHDR 峰值 {r.Peak:F2}" +
+                            $"\n{source} {goal:F2} nits ({offset})";
+                }
+                else details += "\n目标不可用";
+                text += details;
+            }
+            else text += "\nHDR 已关闭";
+        }
         text += "\n" + summary;
-        if (text.Length <= 127) return text;
-        return text[..(char.IsHighSurrogate(text[125]) ? 125 : 126)] + "…";
+        if (text.Length <= maxLength) return text;
+        return text[..(char.IsHighSurrogate(text[maxLength - 2]) ? maxLength - 2 : maxLength - 1)] + "…";
     }
 
     internal static Data Packet(nint window, nint icon, string text)

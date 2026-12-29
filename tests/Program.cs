@@ -204,6 +204,17 @@ static class Tests
             var packet = Tray.Packet(1, 2, tip);
             Check(packet.Size == 952 && (byte*)packet.Tip - (byte*)&packet == 40, "x64 NOTIFYICONDATAW v2 layout");
             Check(new string(packet.Tip) == tip, "native UTF-16 tooltip");
+            string slow = $"上次显示响应过慢，写入间隔至少 {MonitorTrigger.CooldownMs / 1000} 秒。";
+            foreach (double? goal in new[] { start.EdidPeak, 80d, 10000d })
+            {
+                string warning = Tray.Tooltip(start, true, slow + "\n已达标", goal);
+                var native = Tray.Packet(1, 2, warning);
+                Check(warning.Length <= 127 && new string(native.Tip).EndsWith(slow) &&
+                    warning.Contains("480.00") && warning.Contains("1062.89") &&
+                    warning.Contains($"{goal:F2} nits") && warning.Contains("%)"),
+                    $"complete stall warning and readings at {goal:F2} nits");
+                if (goal == start.EdidPeak) Console.WriteLine(warning);
+            }
             string longTip = Tray.Tooltip(null, true, new string('测', 200), null);
             var full = Tray.Packet(1, 2, longTip);
             Check(longTip.Length == 127 && full.Tip[127] == 0 && new string(full.Tip) == longTip, "terminated full tooltip");
